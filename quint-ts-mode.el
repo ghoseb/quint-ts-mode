@@ -709,7 +709,7 @@ line break after it."
 Fold between its brackets if its body is bracketed."
   (let ((body (or (treesit-node-child-by-field-name node "body")
                   (treesit-node-child-by-field-name node "value"))))
-    (if (and body (quint-ts-mode--fold-brackets body 0)
+    (if (and body (quint-ts-mode--fold-brackets body (cons 0 0))
              (= (line-number-at-pos (treesit-node-start body))
                 (line-number-at-pos (treesit-node-start node))))
         (quint-ts-mode--fold-brackets body offset)
