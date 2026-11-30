@@ -28,6 +28,7 @@
 ;;; Code:
 
 (require 'comint)
+(require 'json)
 (require 'compile)
 (require 'seq)
 (require 'transient)
@@ -56,6 +57,12 @@
 Commands that use Apalache (verify, compile to TLA+) run there.  Nil
 means the directory of the spec, which is what quint does itself."
   :type '(choice (const :tag "Directory of the spec" nil) directory))
+
+(defcustom quint-tools-pretty-print-json nil
+  "Whether to indent the JSON of a spec compiled to JSON.
+quint writes it on one line.  Indenting a large spec, whose JSON can
+take megabytes, takes a few seconds."
+  :type 'boolean)
 
 ;;;; The spec at point
 
@@ -410,6 +417,8 @@ Show the result in a read-only buffer, or the errors in *Quint: compile*."
                        (let ((inhibit-read-only t))
                          (insert-buffer-substring result 1 start))))
                    (insert-buffer-substring result start)
+                   (when (and (equal target "json") quint-tools-pretty-print-json)
+                     (json-pretty-print-buffer))
                    (quint-tools--set-mode-for
                     (concat (file-name-base file) (if (equal target "json") ".json" ".tla")))
                    (goto-char (point-min))
