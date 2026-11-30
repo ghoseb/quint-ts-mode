@@ -106,6 +106,71 @@ one of QUALIFIERS are returned."
                          (quint-tools--node-name node)))
                   (treesit-node-children module)))))
 
+(defun quint-tools--typecheck-json ()
+  "Typecheck the current buffer and return quint's JSON output, or nil.
+Nil means the spec does not typecheck.  An unsaved buffer is written
+to a temporary file next to its file, so imports still resolve."
+  (let* ((file buffer-file-name)
+         (input (if (or (not file) (buffer-modified-p))
+                    (let ((temp (make-temp-file
+                                 (expand-file-name ".quint-tools-"
+                                                   (if file (file-name-directory file)
+                                                     default-directory))
+                                 nil ".qnt")))
+                      (write-region nil nil temp nil 'silent)
+                      temp)
+                  file))
+         (output (make-temp-file "quint-tools-" nil ".json"))
+         (process-environment (cons "FORCE_COLOR=0" process-environment)))
+    (unwind-protect
+        (when (eql 0 (call-process quint-tools-program nil nil nil
+                                   "typecheck" "--out" output input))
+          (with-temp-buffer
+            (insert-file-contents output)
+            (json-parse-buffer :object-type 'alist :array-type 'list)))
+      (delete-file output)
+      (unless (equal input file)
+        (delete-file input)))))
+
+(defun quint-tools--boolean-names (json name kinds &optional seen)
+  "Return the boolean definitions without parameters in module NAME.
+JSON is the output of `quint typecheck'.  Names brought in by the
+declarations of KINDS, such as \"import\" and \"export\", are included,
+those of an import `as Q' as Q::name.  SEEN holds the modules visited."
+  (let ((types (alist-get 'types json))
+        (module (seq-find (lambda (module) (equal (alist-get 'name module) name))
+                          (alist-get 'modules json)))
+        (seen (cons name seen)))
+    (mapcan
+     (lambda (declaration)
+       (let-alist declaration
+         (cond
+          ((equal .kind "def")
+           (and (member .qualifier '("val" "def" "invariant" "pureval" "puredef"))
+                (equal (let-alist (alist-get (intern (number-to-string .id)) types)
+                         .type.kind)
+                       "bool")
+                (list .name)))
+          ((and (member .kind kinds) .protoName (not (member .protoName seen)))
+           ;; What a module brings in is its own and its exported names.
+           (let ((names (quint-tools--boolean-names json .protoName '("export") seen)))
+             (cond (.qualifiedName
+                    (mapcar (lambda (name) (concat .qualifiedName "::" name)) names))
+                   ((or (null .defName) (equal .defName "*")) names)
+                   ((member .defName names) (list .defName))))))))
+     (alist-get 'declarations module))))
+
+(defun quint-tools--invariant-names ()
+  "Return the names of the definitions that can be checked as invariants.
+Those are the boolean definitions without parameters visible in the
+module at point, according to quint's type checker.  When the spec
+does not typecheck, return every definition that could be one."
+  (if-let* ((json (quint-tools--typecheck-json))
+            (name (quint-tools--module)))
+      (delete-dups
+       (quint-tools--boolean-names json name '("import" "instance" "export")))
+    (quint-tools--definitions "val" "def" "pure val" "pure def" "invariant")))
+
 ;;;; Running quint
 
 (defvar-local quint-tools--arguments nil
@@ -327,15 +392,15 @@ Show the result in a read-only buffer, or the errors in *Quint: compile*."
   "Read an action name with PROMPT, INITIAL and HISTORY."
   (funcall (quint-tools--definition-reader "action") prompt initial history))
 
-(defun quint-tools--read-invariant (prompt initial history)
-  "Read an invariant name with PROMPT, INITIAL and HISTORY."
-  (funcall (quint-tools--definition-reader "val" "def" "pure val" "pure def" "invariant")
-           prompt initial history))
+(defun quint-tools--read-invariant (prompt _initial history)
+  "Read an invariant name with PROMPT and HISTORY."
+  (completing-read prompt (quint-tools--invariant-names) nil nil nil history))
 
-(defun quint-tools--read-invariants (prompt initial history)
-  "Read invariant names with PROMPT, INITIAL and HISTORY."
-  (funcall (quint-tools--read-names "val" "def" "pure val" "pure def" "invariant")
-           prompt initial history))
+(defun quint-tools--read-invariants (prompt _initial history)
+  "Read space separated invariant names with PROMPT and HISTORY."
+  (string-join (completing-read-multiple prompt (quint-tools--invariant-names)
+                                         nil nil nil history)
+               " "))
 
 (defun quint-tools--read-temporal (prompt initial history)
   "Read temporal property names with PROMPT, INITIAL and HISTORY."
