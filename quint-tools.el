@@ -413,7 +413,8 @@ Show the result in a read-only buffer, or the errors in *Quint: compile*."
                    (quint-tools--set-mode-for
                     (concat (file-name-base file) (if (equal target "json") ".json" ".tla")))
                    (goto-char (point-min))
-                   (setq buffer-read-only t))
+                   ;; q kills the result and closes the window shown for it.
+                   (view-mode-enter nil #'kill-buffer))
                  (display-buffer (current-buffer))
                  (message "Compiled %s" (file-name-nondirectory file)))
              (display-buffer errors)
