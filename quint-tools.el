@@ -79,11 +79,27 @@ means the directory of the spec, which is what quint does itself."
   "Return the name defined by NODE."
   (treesit-node-text (treesit-node-child-by-field-name node "name") t))
 
+(defun quint-tools--menu-main ()
+  "Return the main module set in the open menu, or nil.
+This reads the --main option itself: `transient-get-value' would exit
+the menu when called while the menu is redrawn."
+  (and transient--prefix
+       (when-let* ((option (seq-find (lambda (suffix)
+                                       (and (cl-typep suffix 'transient-option)
+                                            (equal (oref suffix argument) "--main=")))
+                                     transient--suffixes))
+                   (value (oref option value)))
+         (and (not (string-empty-p value)) value))))
+
 (defun quint-tools--module-node ()
-  "Return the module definition at point, or the last one in the buffer.
-Quint takes the last module of a file as its main module."
-  (let ((modules (quint-tools--module-nodes)))
-    (or (seq-find (lambda (node) (and (<= (treesit-node-start node) (point))
+  "Return the module definition the commands act on.
+That is the main module set in the open menu, else the module at
+point, else the last one in the buffer."
+  (let ((modules (quint-tools--module-nodes))
+        (main (quint-tools--menu-main)))
+    (or (and main (seq-find (lambda (node) (equal (quint-tools--node-name node) main))
+                            modules))
+        (seq-find (lambda (node) (and (<= (treesit-node-start node) (point))
                                       (< (point) (treesit-node-end node))))
                   modules)
         (car (last modules)))))
@@ -132,11 +148,13 @@ to a temporary file next to its file, so imports still resolve."
       (unless (equal input file)
         (delete-file input)))))
 
-(defun quint-tools--boolean-names (json name kinds &optional seen)
-  "Return the boolean definitions without parameters in module NAME.
-JSON is the output of `quint typecheck'.  Names brought in by the
-declarations of KINDS, such as \"import\" and \"export\", are included,
-those of an import `as Q' as Q::name.  SEEN holds the modules visited."
+(defun quint-tools--visible-names (json name qualifiers kinds &optional seen)
+  "Return the definitions without parameters visible in module NAME.
+JSON is the output of `quint typecheck'.  Only definitions with one of
+QUALIFIERS, as quint spells them (such as \"action\" or \"pureval\"),
+and of type bool are returned.  Names brought in by the declarations
+of KINDS, such as \"import\" and \"export\", are included, those of an
+import `as Q' as Q::name.  SEEN holds the modules visited."
   (let ((types (alist-get 'types json))
         (module (seq-find (lambda (module) (equal (alist-get 'name module) name))
                           (alist-get 'modules json)))
@@ -146,30 +164,39 @@ those of an import `as Q' as Q::name.  SEEN holds the modules visited."
        (let-alist declaration
          (cond
           ((equal .kind "def")
-           (and (member .qualifier '("val" "def" "invariant" "pureval" "puredef"))
+           (and (member .qualifier qualifiers)
                 (equal (let-alist (alist-get (intern (number-to-string .id)) types)
                          .type.kind)
                        "bool")
                 (list .name)))
           ((and (member .kind kinds) .protoName (not (member .protoName seen)))
            ;; What a module brings in is its own and its exported names.
-           (let ((names (quint-tools--boolean-names json .protoName '("export") seen)))
+           (let ((names (quint-tools--visible-names json .protoName qualifiers
+                                                    '("export") seen)))
              (cond (.qualifiedName
                     (mapcar (lambda (name) (concat .qualifiedName "::" name)) names))
                    ((or (null .defName) (equal .defName "*")) names)
                    ((member .defName names) (list .defName))))))))
      (alist-get 'declarations module))))
 
-(defun quint-tools--invariant-names ()
-  "Return the names of the definitions that can be checked as invariants.
+(defun quint-tools--names (&rest qualifiers)
+  "Return the definitions with one of QUALIFIERS the commands can use.
 Those are the boolean definitions without parameters visible in the
-module at point, according to quint's type checker.  When the spec
-does not typecheck, return every definition that could be one."
+module the commands act on, according to quint's type checker, with
+QUALIFIERS spelled as quint does (\"pureval\").  When the spec does
+not typecheck, return every definition of the module with one of
+QUALIFIERS."
   (if-let* ((json (quint-tools--typecheck-json))
             (name (quint-tools--module)))
       (delete-dups
-       (quint-tools--boolean-names json name '("import" "instance" "export")))
-    (quint-tools--definitions "val" "def" "pure val" "pure def" "invariant")))
+       (quint-tools--visible-names json name qualifiers '("import" "instance" "export")))
+    (apply #'quint-tools--definitions
+           (mapcar (lambda (qualifier)
+                     (pcase qualifier ("pureval" "pure val") ("puredef" "pure def") (_ qualifier)))
+                   qualifiers))))
+
+(defconst quint-tools--property-qualifiers '("val" "def" "invariant" "pureval" "puredef")
+  "The qualifiers of definitions that can be checked as invariants.")
 
 ;;;; Running quint
 
@@ -240,7 +267,7 @@ That is `quint-tools-apalache-directory' when Apalache does the work."
       (setq quint-tools--arguments arguments))
     buffer))
 
-(defconst quint-tools--name-list-options '("--invariants" "--witnesses")
+(defconst quint-tools--name-list-options '("--invariants")
   "Options of quint that take definition names as separate arguments.")
 
 (defun quint-tools--split-name-lists (arguments)
@@ -256,12 +283,26 @@ quint reads `--invariants A B', while `--invariants=A B' is one name."
               (list argument)))
           arguments))
 
+(defconst quint-tools--main-commands '("run" "test" "verify" "compile")
+  "The quint commands that take a main module.")
+
+(defun quint-tools--command-line (command file module arguments)
+  "Return the arguments of quint to run COMMAND on FILE with ARGUMENTS.
+MODULE, when non-nil, is the main module unless ARGUMENTS name one:
+without it quint takes the module named like the file.  FILE comes
+right after COMMAND: an option taking a list, such as --invariants,
+would read a file name after it as one more value."
+  (append (list command file)
+          (and module
+               (member command quint-tools--main-commands)
+               (not (transient-arg-value "--main=" arguments))
+               (list (concat "--main=" module)))
+          (quint-tools--split-name-lists arguments)))
+
 (defun quint-tools--run (command &optional arguments)
-  "Run the quint COMMAND with ARGUMENTS on the file of the current buffer.
-The file comes right after COMMAND: an option taking a list, such as
---invariants, would read a file name after it as one more value."
-  (quint-tools--start (append (list command (quint-tools--file))
-                              (quint-tools--split-name-lists arguments))))
+  "Run the quint COMMAND with ARGUMENTS on the file of the current buffer."
+  (quint-tools--start (quint-tools--command-line command (quint-tools--file)
+                                                 (quint-tools--module) arguments)))
 
 (defun quint-tools-rerun-with-seed ()
   "Rerun the command of this output buffer with the seed it reported."
@@ -325,6 +366,7 @@ TLA+ starts at the module header; anything before it is a log."
   "Compile the spec to TARGET (\"tlaplus\" or \"json\") with ARGUMENTS.
 Show the result in a read-only buffer, or the errors in *Quint: compile*."
   (let* ((file (quint-tools--file))
+         (module (quint-tools--module))
          (name (format "*Quint %s: %s*" (if (equal target "json") "JSON" "TLA+")
                        (file-name-nondirectory file)))
          (result (generate-new-buffer " *quint compile*"))
@@ -333,8 +375,9 @@ Show the result in a read-only buffer, or the errors in *Quint: compile*."
     (with-current-buffer errors
       (let ((inhibit-read-only t)) (erase-buffer))
       (quint-tools-compilation-mode)
-      (setq quint-tools--arguments (append (list "compile" (concat "--target=" target))
-                                           arguments (list file))))
+      (setq quint-tools--arguments
+            (quint-tools--command-line "compile" file module
+                                       (cons (concat "--target=" target) arguments))))
     (let ((default-directory
            (quint-tools--directory (buffer-local-value 'quint-tools--arguments errors))))
       (make-process
@@ -370,45 +413,59 @@ Show the result in a read-only buffer, or the errors in *Quint: compile*."
 
 ;;;; Transient menus
 
+(defun quint-tools--free-constants (json name &optional seen)
+  "Return the constants of module NAME that are left without a value.
+JSON is the output of `quint typecheck'.  Those are the constants of
+NAME and of the modules it imports or exports; an instance gives every
+constant of its module a value.  SEEN holds the modules visited."
+  (let ((module (seq-find (lambda (module) (equal (alist-get 'name module) name))
+                          (alist-get 'modules json)))
+        (seen (cons name seen)))
+    (delete-dups
+     (mapcan (lambda (declaration)
+               (let-alist declaration
+                 (cond ((equal .kind "const") (list .name))
+                       ((and (member .kind '("import" "export")) .protoName
+                             (not (member .protoName seen)))
+                        (quint-tools--free-constants json .protoName seen)))))
+             (alist-get 'declarations module)))))
+
+(defun quint-tools--module-names ()
+  "Return the names of the modules quint can run as main module.
+A module with constants left without a value cannot run.  When the
+spec does not typecheck, or no module can run, return them all."
+  (let ((names (mapcar #'quint-tools--node-name (quint-tools--module-nodes)))
+        (json (quint-tools--typecheck-json)))
+    (or (and json (seq-filter (lambda (name) (null (quint-tools--free-constants json name)))
+                              names))
+        names)))
+
 (defun quint-tools--read-module (prompt _initial history)
   "Read a module name of the current spec with PROMPT and HISTORY."
-  (completing-read prompt (mapcar #'quint-tools--node-name (quint-tools--module-nodes))
-                   nil nil nil history))
+  (completing-read prompt (quint-tools--module-names) nil nil nil history))
 
-(defun quint-tools--definition-reader (&rest qualifiers)
-  "Return a reader of definition names with one of QUALIFIERS."
+(defun quint-tools--name-reader (multiple &rest qualifiers)
+  "Return a reader of definition names with one of QUALIFIERS.
+With MULTIPLE, it reads names separated by commas and returns them
+separated by spaces.  See `quint-tools--names' for QUALIFIERS."
   (lambda (prompt _initial history)
-    (completing-read prompt (apply #'quint-tools--definitions qualifiers)
-                     nil nil nil history)))
+    (let ((names (apply #'quint-tools--names qualifiers)))
+      (if multiple
+          (string-join (completing-read-multiple prompt names nil nil nil history) " ")
+        (completing-read prompt names nil nil nil history)))))
 
-(defun quint-tools--read-names (&rest qualifiers)
-  "Return a reader of space separated definition names with QUALIFIERS."
-  (lambda (prompt _initial history)
-    (string-join (completing-read-multiple prompt (apply #'quint-tools--definitions qualifiers)
-                                           nil nil nil history)
-                 " ")))
-
-(defun quint-tools--read-actions (prompt initial history)
-  "Read an action name with PROMPT, INITIAL and HISTORY."
-  (funcall (quint-tools--definition-reader "action") prompt initial history))
-
-(defun quint-tools--read-invariant (prompt _initial history)
-  "Read an invariant name with PROMPT and HISTORY."
-  (completing-read prompt (quint-tools--invariant-names) nil nil nil history))
-
-(defun quint-tools--read-invariants (prompt _initial history)
-  "Read space separated invariant names with PROMPT and HISTORY."
-  (string-join (completing-read-multiple prompt (quint-tools--invariant-names)
-                                         nil nil nil history)
-               " "))
-
-(defun quint-tools--read-temporal (prompt initial history)
-  "Read temporal property names with PROMPT, INITIAL and HISTORY."
-  (funcall (quint-tools--read-names "temporal") prompt initial history))
-
-(defun quint-tools--read-tests (prompt initial history)
-  "Read a test name or regexp with PROMPT, INITIAL and HISTORY."
-  (funcall (quint-tools--definition-reader "run") prompt initial history))
+(defalias 'quint-tools--read-action (quint-tools--name-reader nil "action")
+  "Read an action name with PROMPT, INITIAL and HISTORY.")
+(defalias 'quint-tools--read-invariant
+  (apply #'quint-tools--name-reader nil quint-tools--property-qualifiers)
+  "Read an invariant name with PROMPT, INITIAL and HISTORY.")
+(defalias 'quint-tools--read-invariants
+  (apply #'quint-tools--name-reader t quint-tools--property-qualifiers)
+  "Read invariant names with PROMPT, INITIAL and HISTORY.")
+(defalias 'quint-tools--read-temporal (quint-tools--name-reader t "temporal")
+  "Read temporal property names with PROMPT, INITIAL and HISTORY.")
+(defalias 'quint-tools--read-test (quint-tools--name-reader nil "run")
+  "Read a test name or regexp with PROMPT, INITIAL and HISTORY.")
 
 (transient-define-argument quint-tools--main ()
   :description "Main module"
@@ -420,13 +477,13 @@ Show the result in a read-only buffer, or the errors in *Quint: compile*."
   :description "Init action"
   :class 'transient-option
   :argument "--init="
-  :reader #'quint-tools--read-actions)
+  :reader #'quint-tools--read-action)
 
 (transient-define-argument quint-tools--step ()
   :description "Step action"
   :class 'transient-option
   :argument "--step="
-  :reader #'quint-tools--read-actions)
+  :reader #'quint-tools--read-action)
 
 (transient-define-argument quint-tools--verbosity ()
   :description "Verbosity"
@@ -458,8 +515,7 @@ Show the result in a read-only buffer, or the errors in *Quint: compile*."
     ("-v" "Invariant" "--invariant=" :reader quint-tools--read-invariant)
     ("-V" "Invariants" "--invariants=" :reader quint-tools--read-invariants)
     ("-n" "No invariants" "--no-invariant")
-    ("-o" "Observation" "--observation=" :reader quint-tools--read-invariant)
-    ("-w" "Witnesses" "--witnesses=" :reader quint-tools--read-invariants)]
+    ("-o" "Observation" "--observation=" :reader quint-tools--read-invariant)]
    ["Search"
     ("-S" "Max samples" "--max-samples=" :reader transient-read-number-N+)
     ("-x" "Max steps" "--max-steps=" :reader transient-read-number-N+)
@@ -480,7 +536,7 @@ Show the result in a read-only buffer, or the errors in *Quint: compile*."
   [:description quint-tools--menu-file
    ["Tests"
     ("-m" quint-tools--main)
-    ("-t" "Match" "--match=" :reader quint-tools--read-tests)]
+    ("-t" "Match" "--match=" :reader quint-tools--read-test)]
    ["Search"
     ("-S" "Max samples" "--max-samples=" :reader transient-read-number-N+)
     ("-r" "Seed" "--seed=")
