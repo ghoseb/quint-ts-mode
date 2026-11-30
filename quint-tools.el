@@ -331,6 +331,15 @@ would read a file name after it as one more value."
   (quint-tools--run "typecheck"))
 
 ;;;###autoload
+(defun quint-tools-frame-check ()
+  "Check that every step of the spec sets every variable.
+Apalache checks this before it explores any state, so quint verify
+stops after zero steps.  The simulator of quint run does not check it:
+a variable that a step does not set silently drops out of its state."
+  (interactive)
+  (quint-tools--run "verify" '("--max-steps=0" "--no-invariant")))
+
+;;;###autoload
 (defun quint-tools-docs ()
   "Show the documentation of the spec, made from its /// comments."
   (interactive)
@@ -600,7 +609,8 @@ separated by spaces.  See `quint-tools--names' for QUALIFIERS."
   [:description quint-tools--menu-file
    ["Check"
     ("p" "Parse" quint-tools-parse)
-    ("t" "Typecheck" quint-tools-typecheck)]
+    ("t" "Typecheck" quint-tools-typecheck)
+    ("f" "Frame check" quint-tools-frame-check)]
    ["Simulate"
     ("r" "Run..." quint-tools-run-menu)
     ("T" "Test..." quint-tools-test-menu)]
