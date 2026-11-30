@@ -704,6 +704,46 @@ line break after it."
     (when (< beg end)
       (treesit-fold--cons-add (cons beg end) offset))))
 
+(defun quint-ts-mode--own-line-comment-p (node)
+  "Return non-nil if NODE is a // or /// comment alone on its line."
+  (and (string-prefix-p "//" (treesit-node-text node t))
+       (save-excursion
+         (goto-char (treesit-node-start node))
+         (skip-chars-backward " \t")
+         (bolp))))
+
+(defun quint-ts-mode--comment-continues-p (previous node)
+  "Return non-nil if comment NODE continues comment PREVIOUS.
+Both must be line comments of the same kind, alone on their lines,
+with NODE on the next line at the same column."
+  (and previous node
+       (equal (treesit-node-type previous) (treesit-node-type node))
+       (quint-ts-mode--own-line-comment-p previous)
+       (quint-ts-mode--own-line-comment-p node)
+       (= (1+ (line-number-at-pos (treesit-node-start previous)))
+          (line-number-at-pos (treesit-node-start node)))
+       (= (save-excursion (goto-char (treesit-node-start previous)) (current-column))
+          (save-excursion (goto-char (treesit-node-start node)) (current-column)))))
+
+(defun quint-ts-mode--fold-comment (node offset)
+  "Return the fold range for comment NODE, moved by OFFSET.
+Each line of a // comment is a node of its own, so a run of them
+folds together, after the first line.  A /* */ comment folds after
+its first line."
+  (if (not (quint-ts-mode--own-line-comment-p node))
+      (quint-ts-mode--fold-after-first-line node offset)
+    (let ((first node) (last node))
+      (while (quint-ts-mode--comment-continues-p (treesit-node-prev-sibling first t) first)
+        (setq first (treesit-node-prev-sibling first t)))
+      (while (quint-ts-mode--comment-continues-p last (treesit-node-next-sibling last t))
+        (setq last (treesit-node-next-sibling last t)))
+      (unless (treesit-node-eq first last)
+        (let ((beg (save-excursion (goto-char (treesit-node-start first)) (line-end-position)))
+              (end (save-excursion (goto-char (treesit-node-end last))
+                                   (skip-chars-backward " \t\n")
+                                   (point))))
+          (treesit-fold--cons-add (cons beg end) offset))))))
+
 (defun quint-ts-mode--fold-definition (node offset)
   "Return the fold range for definition NODE, moved by OFFSET.
 Fold between its brackets if its body is bracketed."
@@ -725,8 +765,8 @@ Fold between its brackets if its body is bracketed."
                 block_expression match_expression record_literal record_type
                 list_literal tuple_literal call_expression ufcs_call_expression
                 instance_declaration anonymous_instance_declaration))
-    (comment . quint-ts-mode--fold-after-first-line)
-    (documentation_comment . quint-ts-mode--fold-after-first-line))
+    (comment . quint-ts-mode--fold-comment)
+    (documentation_comment . quint-ts-mode--fold-comment))
   "Fold rules for treesit-fold in `quint-ts-mode'.")
 
 (with-eval-after-load 'treesit-fold
