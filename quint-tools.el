@@ -175,9 +175,28 @@ That is `quint-tools-apalache-directory' when Apalache does the work."
       (setq quint-tools--arguments arguments))
     buffer))
 
+(defconst quint-tools--name-list-options '("--invariants" "--witnesses")
+  "Options of quint that take definition names as separate arguments.")
+
+(defun quint-tools--split-name-lists (arguments)
+  "Return ARGUMENTS with each `--option=A B' of a name list as separate words.
+quint reads `--invariants A B', while `--invariants=A B' is one name."
+  (mapcan (lambda (argument)
+            (if (string-match "\\`\\(--[a-z-]+\\)=\\(.*\\)\\'" argument)
+                (let ((option (match-string 1 argument))
+                      (value (match-string 2 argument)))
+                  (if (member option quint-tools--name-list-options)
+                      (cons option (split-string value))
+                    (list argument)))
+              (list argument)))
+          arguments))
+
 (defun quint-tools--run (command &optional arguments)
-  "Run the quint COMMAND with ARGUMENTS on the file of the current buffer."
-  (quint-tools--start (append (list command) arguments (list (quint-tools--file)))))
+  "Run the quint COMMAND with ARGUMENTS on the file of the current buffer.
+The file comes right after COMMAND: an option taking a list, such as
+--invariants, would read a file name after it as one more value."
+  (quint-tools--start (append (list command (quint-tools--file))
+                              (quint-tools--split-name-lists arguments))))
 
 (defun quint-tools-rerun-with-seed ()
   "Rerun the command of this output buffer with the seed it reported."
@@ -190,9 +209,8 @@ That is `quint-tools-apalache-directory' when Apalache does the work."
       (setq seed (match-string-no-properties 1)))
     (quint-tools--start
      (append (seq-remove (lambda (argument) (string-prefix-p "--seed=" argument))
-                         (butlast arguments))
-             (list seed)
-             (last arguments)))))
+                         arguments)
+             (list seed)))))
 
 ;;;###autoload
 (defun quint-tools-parse ()
